@@ -2,7 +2,7 @@
 // @name         Kaggle Queue Monitor (Multi-Instance + Push Alerts + ETA)
 // @name:zh-CN   Kaggle 排队实时排名监控助手（多实例 + 推送提醒 + 预估耗时版）
 // @namespace    https://www.kaggle.com/
-// @version      1.7.0
+// @version      1.7.1
 // @description  Real-time multi-instance TPU/GPU queue rank monitor with ETA estimation and threshold/ready push alerts (PushPlus, ServerChan, Bark, ntfy, Resend, Discord/Slack/Webhook) for Kaggle.
 // @description:zh-CN 在 Kaggle 网页版常驻监控多个 TPU/GPU 排队实例的实时排名、进度与预估排队耗时，支持排队到达指定名次（如50）或运行就绪时自动发送微信/邮件/Bark/ntfy/Discord/Webhook推送提醒
 // @author       Nainai
@@ -362,7 +362,7 @@
 
   if (!IS_TOP) return;
 
-  console.log('[Kaggle Queue Monitor] v1.7.0 initialized:', location.href);
+  console.log('[Kaggle Queue Monitor] v1.7.1 initialized:', location.href);
 
   // ==================== 状态管理（仅顶层窗口） ====================
   let baseTitle = document.title || 'Kaggle';
@@ -1304,6 +1304,7 @@
 
   // ==================== 纯 DOM 悬浮面板 + 推送设置抽屉 ====================
   let ui = null;
+  let cleanupPanelListeners = null;
 
   function el(tag, attrs = {}, text = '') {
     const node = document.createElement(tag);
@@ -1511,7 +1512,14 @@
 
   function ensurePanel() {
     if (!document.body) return;
-    if (document.getElementById('kqm-panel')) return;
+    if (document.getElementById('kqm-panel')) {
+      if (ui && typeof ui.ensureInViewport === 'function') ui.ensureInViewport();
+      return;
+    }
+    if (typeof cleanupPanelListeners === 'function') {
+      cleanupPanelListeners();
+      cleanupPanelListeners = null;
+    }
 
     const btnStyle = {
       background: 'rgba(255,255,255,0.12)',
@@ -1531,6 +1539,10 @@
         bottom: '18px',
         zIndex: '2147483647',
         width: '324px',
+        maxWidth: 'calc(100vw - 8px)',
+        maxHeight: 'calc(100vh - 8px)',
+        display: 'flex',
+        flexDirection: 'column',
         background: 'rgba(20, 24, 33, 0.96)',
         color: '#f3f6fb',
         border: '1px solid rgba(56, 189, 248, 0.45)',
@@ -1551,6 +1563,8 @@
         padding: '8px 10px',
         background: 'rgba(255, 255, 255, 0.06)',
         cursor: 'move',
+        touchAction: 'none',
+        flexShrink: '0',
         borderBottom: '1px solid rgba(255, 255, 255, 0.08)'
       }
     });
@@ -1580,7 +1594,7 @@
     headerBtns.append(langBtn, settingBtn, refreshBtn, toggleBtn);
     header.append(titleWrap, headerBtns);
 
-    const body = el('div', { style: { padding: '8px 10px 10px' } });
+    const body = el('div', { style: { padding: '8px 10px 10px', overflowY: 'auto', minHeight: '0' } });
     const settingsBox = buildSettingsBox(btnStyle);
 
     const listWrap = el('div', {
@@ -1605,28 +1619,231 @@
     panel.append(header, body);
     document.body.appendChild(panel);
 
-    let dragging = false, startX = 0, startY = 0, origRight = 18, origBottom = 18;
-    header.addEventListener('mousedown', (e) => {
-      if (e.target.tagName === 'BUTTON') return;
+    const PANEL_MARGIN = 4;
+    const DEFAULT_PANEL_RIGHT = 18;
+    const DEFAULT_PANEL_BOTTOM = 18;
+    let dragging = false, startX = 0, startY = 0, origRight = DEFAULT_PANEL_RIGHT, origBottom = DEFAULT_PANEL_BOTTOM;
+    let activePointerId = null;
+    let dragMetrics = null;
+    let dragShield = null;
+    let dragRafId = null;
+    let pendingDragPos = null;
+
+    function getViewportSize() {
+      const docEl = document.documentElement;
+      return {
+        vw: (docEl && docEl.clientWidth) || window.innerWidth || 0,
+        vh: (docEl && docEl.clientHeight) || window.innerHeight || 0
+      };
+    }
+
+    function clampPanelPosition(right, bottom, metrics) {
+      let vw, vh, pw, ph;
+      if (metrics) {
+        vw = metrics.vw;
+        vh = metrics.vh;
+        pw = metrics.pw;
+        ph = metrics.ph;
+      } else {
+        const vp = getViewportSize();
+        vw = vp.vw;
+        vh = vp.vh;
+        const rect = panel.getBoundingClientRect();
+        pw = rect.width || panel.offsetWidth || 324;
+        ph = rect.height || panel.offsetHeight || 40;
+      }
+      if (vw <= 0 || vh <= 0) {
+        return {
+          right: Math.max(PANEL_MARGIN, Math.round(right)),
+          bottom: Math.max(PANEL_MARGIN, Math.round(bottom))
+        };
+      }
+      const maxRight = Math.max(PANEL_MARGIN, vw - pw - PANEL_MARGIN);
+      const clampedRight = Math.min(Math.max(PANEL_MARGIN, right), maxRight);
+      const maxBottom = vh - ph - PANEL_MARGIN;
+      const clampedBottom = maxBottom < PANEL_MARGIN
+        ? maxBottom
+        : Math.min(Math.max(PANEL_MARGIN, bottom), maxBottom);
+      return {
+        right: Math.round(clampedRight),
+        bottom: Math.round(clampedBottom)
+      };
+    }
+
+    function applyPanelPosition(right, bottom, metrics) {
+      const pos = clampPanelPosition(right, bottom, metrics);
+      panel.style.right = pos.right + 'px';
+      panel.style.bottom = pos.bottom + 'px';
+      return pos;
+    }
+
+    function ensurePanelInViewport() {
+      if (!panel.isConnected || dragging) return;
+      const { vw, vh } = getViewportSize();
+      if (vw <= 0 || vh <= 0) return;
+      const rect = panel.getBoundingClientRect();
+      const curRight = vw - rect.right;
+      const curBottom = vh - rect.bottom;
+      applyPanelPosition(curRight, curBottom);
+    }
+
+    function mountDragShield() {
+      if (dragShield && dragShield.isConnected) return;
+      const oldShield = document.getElementById('kqm-drag-shield');
+      if (oldShield) oldShield.remove();
+      dragShield = el('div', {
+        id: 'kqm-drag-shield',
+        style: {
+          position: 'fixed',
+          left: '0',
+          top: '0',
+          width: '100vw',
+          height: '100vh',
+          zIndex: '2147483646',
+          cursor: 'move',
+          background: 'transparent',
+          userSelect: 'none'
+        }
+      });
+      document.body.appendChild(dragShield);
+    }
+
+    function unmountDragShield() {
+      if (dragShield) {
+        dragShield.remove();
+        dragShield = null;
+      }
+      const stale = document.getElementById('kqm-drag-shield');
+      if (stale) stale.remove();
+    }
+
+    function flushPendingDragPos() {
+      dragRafId = null;
+      if (!pendingDragPos) return;
+      const next = pendingDragPos;
+      pendingDragPos = null;
+      applyPanelPosition(next.right, next.bottom, dragMetrics);
+    }
+
+    function finishDrag() {
+      if (dragRafId !== null) {
+        cancelAnimationFrame(dragRafId);
+        dragRafId = null;
+      }
+      if (pendingDragPos) {
+        const next = pendingDragPos;
+        pendingDragPos = null;
+        applyPanelPosition(next.right, next.bottom, dragMetrics);
+      }
+      const pid = activePointerId;
+      activePointerId = null;
+      dragging = false;
+      dragMetrics = null;
+      unmountDragShield();
+      if (pid !== null && typeof header.releasePointerCapture === 'function') {
+        try {
+          if (typeof header.hasPointerCapture !== 'function' || header.hasPointerCapture(pid)) {
+            header.releasePointerCapture(pid);
+          }
+        } catch (_) {}
+      }
+      ensurePanelInViewport();
+    }
+
+    header.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('button')) return;
+      if (dragging) finishDrag();
+      const { vw, vh } = getViewportSize();
+      const rect = panel.getBoundingClientRect();
       dragging = true;
+      activePointerId = e.pointerId;
       startX = e.clientX;
       startY = e.clientY;
-      const rect = panel.getBoundingClientRect();
-      origRight = window.innerWidth - rect.right;
-      origBottom = window.innerHeight - rect.bottom;
+      origRight = vw - rect.right;
+      origBottom = vh - rect.bottom;
+      dragMetrics = {
+        vw,
+        vh,
+        pw: rect.width || panel.offsetWidth || 324,
+        ph: rect.height || panel.offsetHeight || 40
+      };
+      mountDragShield();
+      if (typeof header.setPointerCapture === 'function') {
+        try { header.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+      e.preventDefault();
     });
-    window.addEventListener('mousemove', (e) => {
+    header.addEventListener('dblclick', (e) => {
+      if (e.target && e.target.closest && e.target.closest('button')) return;
+      applyPanelPosition(DEFAULT_PANEL_RIGHT, DEFAULT_PANEL_BOTTOM);
+    });
+    const onPointerMove = (e) => {
       if (!dragging) return;
-      panel.style.right = Math.max(4, origRight - (e.clientX - startX)) + 'px';
-      panel.style.bottom = Math.max(4, origBottom - (e.clientY - startY)) + 'px';
-    });
-    window.addEventListener('mouseup', () => { dragging = false; });
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      if (e.pointerType === 'mouse' && e.buttons === 0) {
+        finishDrag();
+        return;
+      }
+      pendingDragPos = {
+        right: origRight - (e.clientX - startX),
+        bottom: origBottom - (e.clientY - startY)
+      };
+      if (dragRafId === null) {
+        dragRafId = requestAnimationFrame(flushPendingDragPos);
+      }
+    };
+    const onPointerEnd = (e) => {
+      if (!dragging) return;
+      if (e && activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+      finishDrag();
+    };
+    const onWindowBlur = () => {
+      if (!dragging) return;
+      finishDrag();
+    };
+    const onResize = () => {
+      if (dragging) {
+        const { vw, vh } = getViewportSize();
+        const rect = panel.getBoundingClientRect();
+        dragMetrics = {
+          vw,
+          vh,
+          pw: rect.width || panel.offsetWidth || 324,
+          ph: rect.height || panel.offsetHeight || 40
+        };
+      } else {
+        ensurePanelInViewport();
+      }
+    };
+    window.addEventListener('pointermove', onPointerMove, true);
+    window.addEventListener('pointerup', onPointerEnd, true);
+    window.addEventListener('pointercancel', onPointerEnd, true);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('resize', onResize);
+    cleanupPanelListeners = () => {
+      if (dragRafId !== null) {
+        cancelAnimationFrame(dragRafId);
+        dragRafId = null;
+      }
+      pendingDragPos = null;
+      dragging = false;
+      activePointerId = null;
+      dragMetrics = null;
+      unmountDragShield();
+      window.removeEventListener('pointermove', onPointerMove, true);
+      window.removeEventListener('pointerup', onPointerEnd, true);
+      window.removeEventListener('pointercancel', onPointerEnd, true);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('resize', onResize);
+    };
 
     let collapsed = false;
     toggleBtn.addEventListener('click', () => {
       collapsed = !collapsed;
       body.style.display = collapsed ? 'none' : 'block';
       toggleBtn.textContent = collapsed ? '+' : '—';
+      ensurePanelInViewport();
     });
     langBtn.addEventListener('click', () => {
       uiCfg.lang = getLang() === 'zh' ? 'en' : 'zh';
@@ -1645,6 +1862,7 @@
         body.style.display = 'block';
         toggleBtn.textContent = '—';
       }
+      ensurePanelInViewport();
     });
     refreshBtn.addEventListener('click', () => {
       scanDomForQueueText();
@@ -1704,9 +1922,11 @@
       clearDoneBtn,
       clearAllBtn,
       copyBtn,
-      settingsBox
+      settingsBox,
+      ensureInViewport: ensurePanelInViewport
     };
     renderUI();
+    ensurePanelInViewport();
   }
 
   function renderUI() {
@@ -1756,6 +1976,9 @@
     if (psEl) {
       psEl.textContent = lastPushStatusText;
       psEl.style.color = /失败|报错|错误|fail|error|timeout/i.test(lastPushStatusText) ? '#fca5a5' : '#86efac';
+    }
+    if (ui && typeof ui.ensureInViewport === 'function') {
+      ui.ensureInViewport();
     }
   }
 
